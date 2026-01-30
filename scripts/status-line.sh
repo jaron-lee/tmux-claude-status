@@ -1,52 +1,57 @@
 #!/usr/bin/env bash
 
 # Status line script for tmux status bar
-# Shows Claude status across all sessions
+# Shows Claude status across all panes (pane-level tracking)
 
 STATUS_DIR="$HOME/.cache/tmux-claude-status"
 NOTIFICATION_SOUND="/usr/share/sounds/freedesktop/stereo/complete.oga"
 LAST_STATUS_FILE="$STATUS_DIR/.last-status-summary"
 
-# Count Claude sessions by status
+# Count Claude panes by status
 count_claude_status() {
     local working=0
     local done=0
     local total_claude=0
-    
-    # Check all tmux sessions including SSH remote status
-    while IFS= read -r session; do
-        [ -z "$session" ] && continue
-        
-        # Check for SSH remote status file (e.g., reachgpu-remote.status)
-        local remote_status_file="$STATUS_DIR/${session}-remote.status"
-        local status_file="$STATUS_DIR/${session}.status"
-        
-        # Check if we have any status for this session
-        if [ -f "$remote_status_file" ]; then
-            # SSH session with remote status
-            local status=$(cat "$remote_status_file" 2>/dev/null)
-            if [ -n "$status" ]; then
-                ((total_claude++))
-                case "$status" in
-                    "working") ((working++)) ;;
-                    "done") ((done++)) ;;
-                    "wait") ((working++)) ;;  # Treat wait as working for status line
-                esac
-            fi
-        elif [ -f "$status_file" ]; then
-            # Local session status
-            local status=$(cat "$status_file" 2>/dev/null)
-            if [ -n "$status" ]; then
-                ((total_claude++))
-                case "$status" in
-                    "working") ((working++)) ;;
-                    "done") ((done++)) ;;
-                    "wait") ((working++)) ;;  # Treat wait as working for status line
-                esac
-            fi
+
+    # Check all status files (pane-level: session_wN_pN.status)
+    for status_file in "$STATUS_DIR"/*.status; do
+        [ ! -f "$status_file" ] && continue
+
+        # Extract pane_id from filename
+        local pane_id=$(basename "$status_file" .status)
+
+        # Skip remote files in this loop (will be handled separately)
+        if [[ "$pane_id" == *"-remote" ]]; then
+            continue
         fi
-    done < <(tmux list-sessions -F "#{session_name}" 2>/dev/null)
-    
+
+        # Read status
+        local status=$(cat "$status_file" 2>/dev/null)
+        if [ -n "$status" ]; then
+            ((total_claude++))
+            case "$status" in
+                "working") ((working++)) ;;
+                "done") ((done++)) ;;
+                "wait") ((working++)) ;;  # Treat wait as working for status line
+            esac
+        fi
+    done
+
+    # Also count remote status files
+    for remote_file in "$STATUS_DIR"/*-remote.status; do
+        [ ! -f "$remote_file" ] && continue
+
+        local status=$(cat "$remote_file" 2>/dev/null)
+        if [ -n "$status" ]; then
+            ((total_claude++))
+            case "$status" in
+                "working") ((working++)) ;;
+                "done") ((done++)) ;;
+                "wait") ((working++)) ;;
+            esac
+        fi
+    done
+
     echo "$working:$done:$total_claude"
 }
 
@@ -85,7 +90,7 @@ fi
 
 # Generate status line output
 if [ "$total_claude" -eq 0 ]; then
-    # No Claude sessions
+    # No Claude panes
     echo ""
 elif [ "$working" -eq 0 ] && [ "$done" -gt 0 ]; then
     # All Claudes are done

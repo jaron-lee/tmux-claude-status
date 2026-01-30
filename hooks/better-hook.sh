@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 
 # Claude Code hook for tmux status integration
-# Updates tmux session status files based on Claude's working state
+# Updates tmux pane status files based on Claude's working state
+# Status tracked at pane level: {session}_w{window}_p{pane}.status
 
 STATUS_DIR="$HOME/.cache/tmux-claude-status"
 mkdir -p "$STATUS_DIR"
+mkdir -p "$STATUS_DIR/wait"
 
 # Read JSON from stdin (required by Claude Code hooks)
 JSON_INPUT=$(cat)
 
-# Get tmux session if in tmux OR if we're in an SSH session
+# Get tmux session, window, and pane if in tmux OR if we're in an SSH session
 if [ -n "$TMUX" ] || [ -n "$SSH_CONNECTION" ] || [ -n "$SSH_TTY" ]; then
-    # Try to get session name via tmux command first
+    # Try to get session/window/pane info via tmux command first
     TMUX_SESSION=$(tmux display-message -p '#{session_name}' 2>/dev/null)
-    
+    TMUX_WINDOW=$(tmux display-message -p '#{window_index}' 2>/dev/null)
+    TMUX_PANE=$(tmux display-message -p '#{pane_index}' 2>/dev/null)
+
     # If that fails (e.g., when called from Claude hooks or over SSH)
     if [ -z "$TMUX_SESSION" ]; then
         # For SSH sessions, try to auto-detect session name from the SSH connection
@@ -28,19 +32,27 @@ if [ -n "$TMUX" ] || [ -n "$SSH_CONNECTION" ] || [ -n "$SSH_TTY" ]; then
                 instance-20250620-122051) TMUX_SESSION="reachgpu" ;;
                 *) TMUX_SESSION=$(hostname -s) ;;       # Default to hostname
             esac
+            # For SSH, default to window 0, pane 0 if not detected
+            [ -z "$TMUX_WINDOW" ] && TMUX_WINDOW="0"
+            [ -z "$TMUX_PANE" ] && TMUX_PANE="0"
         else
             # TMUX format: /tmp/tmux-1000/default,3847,10
             # Extract session name from socket path
             SOCKET_PATH=$(echo "$TMUX" | cut -d',' -f1)
             TMUX_SESSION=$(basename "$SOCKET_PATH")
+            # Default window/pane if not detected
+            [ -z "$TMUX_WINDOW" ] && TMUX_WINDOW="0"
+            [ -z "$TMUX_PANE" ] && TMUX_PANE="0"
         fi
     fi
-    
+
     if [ -n "$TMUX_SESSION" ]; then
         HOOK_TYPE="$1"
-        STATUS_FILE="$STATUS_DIR/${TMUX_SESSION}.status"
-        REMOTE_STATUS_FILE="$STATUS_DIR/${TMUX_SESSION}-remote.status"
-        WAIT_FILE="$STATUS_DIR/wait/${TMUX_SESSION}.wait"
+        # Pane-level status file: {session}_w{window}_p{pane}.status
+        PANE_ID="${TMUX_SESSION}_w${TMUX_WINDOW}_p${TMUX_PANE}"
+        STATUS_FILE="$STATUS_DIR/${PANE_ID}.status"
+        REMOTE_STATUS_FILE="$STATUS_DIR/${PANE_ID}-remote.status"
+        WAIT_FILE="$STATUS_DIR/wait/${PANE_ID}.wait"
         
         case "$HOOK_TYPE" in
             "PreToolUse")

@@ -1,62 +1,39 @@
 #!/usr/bin/env bash
 
-# Hook-based session switcher that reads status from files
+# Hook-based pane switcher that reads status from files
+# Shows all panes/windows running Claude, grouped by status
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATUS_DIR="$HOME/.cache/tmux-claude-status"
 
-# Function to check if Claude is in a session (actually running, not just has status file)
-has_claude_in_session() {
-    local session="$1"
-    
-    # Check all panes in the session for claude processes
-    while IFS=: read -r pane_id pane_pid; do
-        if pgrep -P "$pane_pid" -f "claude" >/dev/null 2>&1; then
-            return 0  # Found Claude process
-        fi
-    done < <(tmux list-panes -t "$session" -F "#{pane_id}:#{pane_pid}" 2>/dev/null)
-    
-    return 1  # No Claude process found
-}
-
-# Function to check if session is SSH by examining panes
-is_ssh_session() {
-    local session="$1"
-    # Check if any pane in the session is running SSH
-    if tmux list-panes -t "$session" -F "#{pane_current_command}" 2>/dev/null | grep -q "^ssh$"; then
+# Function to check if Claude is running in a specific pane
+has_claude_in_pane() {
+    local pane_pid="$1"
+    if pgrep -P "$pane_pid" -f "claude" >/dev/null 2>&1; then
         return 0
     fi
-    # Simple fallback: check if session name matches known SSH hosts
-    case "$session" in
-        reachgpu) return 0 ;;
-        *) return 1 ;;
-    esac
+    return 1
 }
 
-
-# Function to get SSH host for session
-get_ssh_host() {
-    local session="$1"
-    # For now, if it's an SSH session, assume the session name is the host
-    # This is simple and works for most cases where session names match SSH config
-    if is_ssh_session "$session"; then
-        echo "$session"
-    fi
+# Function to check if pane is running SSH
+is_ssh_pane() {
+    local pane_cmd="$1"
+    [ "$pane_cmd" = "ssh" ]
 }
 
-# Function to get Claude status from hook files
-get_claude_status() {
-    local session="$1"
-    
-    # Check for remote status file first (for SSH sessions)
-    local remote_status="$STATUS_DIR/${session}-remote.status"
+# Function to get Claude status for a pane
+get_pane_status() {
+    local pane_id="$1"  # Format: session_wN_pN
+
+    # Check for remote status file first (for SSH panes)
+    local remote_status="$STATUS_DIR/${pane_id}-remote.status"
     if [ -f "$remote_status" ]; then
         cat "$remote_status" 2>/dev/null
         return
     fi
-    
+
     # Check local status files
-    local status_file="$STATUS_DIR/${session}.status"
+    local status_file="$STATUS_DIR/${pane_id}.status"
     if [ -f "$status_file" ]; then
         cat "$status_file" 2>/dev/null || echo ""
     else
@@ -64,53 +41,60 @@ get_claude_status() {
     fi
 }
 
-# Get all sessions with formatted output
-get_sessions_with_status() {
-    local working_sessions=()
-    local done_sessions=()
-    local wait_sessions=()
-    local no_claude_sessions=()
-    
-    # Collect all sessions into arrays
-    while IFS=: read -r name windows attached; do
+# Get all panes with Claude and their formatted output
+get_panes_with_status() {
+    local working_panes=()
+    local done_panes=()
+    local wait_panes=()
+    local no_claude_panes=()
+
+    # Collect all panes across all sessions
+    while IFS=$'\t' read -r session_name window_index window_name pane_index pane_pid pane_cmd pane_current_path; do
+        [ -z "$session_name" ] && continue
+
+        local pane_id="${session_name}_w${window_index}_p${pane_index}"
+        local display_name="${session_name}:${window_index}:${pane_index}"
         local formatted_line=""
-        
-        # Check if it's an SSH session
+
+        # Check if it's an SSH pane
         local ssh_indicator=""
-        if is_ssh_session "$name"; then
+        if is_ssh_pane "$pane_cmd"; then
             ssh_indicator="[🌐 ssh]"
         fi
-        
-        # Check if Claude is present (local) or if we have remote status (SSH)
-        local claude_status=$(get_claude_status "$name")
+
+        # Get the current directory basename for context
+        local dir_name=$(basename "$pane_current_path" 2>/dev/null || echo "")
+
+        # Check if Claude is present
+        local claude_status=$(get_pane_status "$pane_id")
         local has_claude=false
-        
-        if has_claude_in_session "$name"; then
+
+        if has_claude_in_pane "$pane_pid"; then
             has_claude=true
-        elif [ -n "$claude_status" ] && is_ssh_session "$name"; then
-            # SSH session with remote status
+        elif [ -n "$claude_status" ] && is_ssh_pane "$pane_cmd"; then
+            # SSH pane with remote status
             has_claude=true
         else
             # Clean up stale status file if Claude is not running
-            if [ -n "$claude_status" ] && ! is_ssh_session "$name"; then
-                rm -f "$STATUS_DIR/${name}.status" 2>/dev/null
+            if [ -n "$claude_status" ] && ! is_ssh_pane "$pane_cmd"; then
+                rm -f "$STATUS_DIR/${pane_id}.status" 2>/dev/null
             fi
         fi
-        
+
         if [ "$has_claude" = true ]; then
             # Default to "done" if no status file exists
             [ -z "$claude_status" ] && claude_status="done"
-            
+
             if [ "$claude_status" = "working" ]; then
                 if [ -n "$ssh_indicator" ]; then
-                    formatted_line=$(printf "%-20s %2s windows %-12s %s [⚡ working]" "$name" "$windows" "$attached" "$ssh_indicator")
+                    formatted_line=$(printf "%-25s %-15s %s [⚡ working]" "$display_name" "$dir_name" "$ssh_indicator")
                 else
-                    formatted_line=$(printf "%-20s %2s windows %-12s [⚡ working]" "$name" "$windows" "$attached")
+                    formatted_line=$(printf "%-25s %-15s [⚡ working]" "$display_name" "$dir_name")
                 fi
-                working_sessions+=("$formatted_line")
+                working_panes+=("$formatted_line")
             elif [ "$claude_status" = "wait" ]; then
                 # Calculate remaining wait time
-                local wait_file="$STATUS_DIR/wait/${name}.wait"
+                local wait_file="$STATUS_DIR/wait/${pane_id}.wait"
                 local wait_info=""
                 if [ -f "$wait_file" ]; then
                     local expiry_time=$(cat "$wait_file" 2>/dev/null)
@@ -122,62 +106,62 @@ get_sessions_with_status() {
                     fi
                 fi
                 if [ -n "$ssh_indicator" ]; then
-                    formatted_line=$(printf "%-20s %2s windows %-12s %s [⏳ wait] %s" "$name" "$windows" "$attached" "$ssh_indicator" "$wait_info")
+                    formatted_line=$(printf "%-25s %-15s %s [⏳ wait] %s" "$display_name" "$dir_name" "$ssh_indicator" "$wait_info")
                 else
-                    formatted_line=$(printf "%-20s %2s windows %-12s [⏳ wait] %s" "$name" "$windows" "$attached" "$wait_info")
+                    formatted_line=$(printf "%-25s %-15s [⏳ wait] %s" "$display_name" "$dir_name" "$wait_info")
                 fi
-                wait_sessions+=("$formatted_line")
+                wait_panes+=("$formatted_line")
             else
                 if [ -n "$ssh_indicator" ]; then
-                    formatted_line=$(printf "%-20s %2s windows %-12s %s [✓ done]" "$name" "$windows" "$attached" "$ssh_indicator")
+                    formatted_line=$(printf "%-25s %-15s %s [✓ done]" "$display_name" "$dir_name" "$ssh_indicator")
                 else
-                    formatted_line=$(printf "%-20s %2s windows %-12s [✓ done]" "$name" "$windows" "$attached")
+                    formatted_line=$(printf "%-25s %-15s [✓ done]" "$display_name" "$dir_name")
                 fi
-                done_sessions+=("$formatted_line")
+                done_panes+=("$formatted_line")
             fi
         else
             if [ -n "$ssh_indicator" ]; then
-                formatted_line=$(printf "%-20s %2s windows %-12s %s [no claude]" "$name" "$windows" "$attached" "$ssh_indicator")
+                formatted_line=$(printf "%-25s %-15s %s [no claude]" "$display_name" "$dir_name" "$ssh_indicator")
             else
-                formatted_line=$(printf "%-20s %2s windows %-12s [no claude]" "$name" "$windows" "$attached")
+                formatted_line=$(printf "%-25s %-15s [no claude]" "$display_name" "$dir_name")
             fi
-            no_claude_sessions+=("$formatted_line")
+            no_claude_panes+=("$formatted_line")
         fi
-    done < <(tmux list-sessions -F "#{session_name}:#{session_windows}:#{?session_attached,(attached),}" 2>/dev/null || echo "")
-    
-    # Output grouped sessions with separators
-    
-    # Working sessions
-    if [ ${#working_sessions[@]} -gt 0 ]; then
+    done < <(tmux list-panes -a -F "#{session_name}	#{window_index}	#{window_name}	#{pane_index}	#{pane_pid}	#{pane_current_command}	#{pane_current_path}" 2>/dev/null || echo "")
+
+    # Output grouped panes with separators
+
+    # Working panes
+    if [ ${#working_panes[@]} -gt 0 ]; then
         echo -e "\033[1;33m━━━ ⚡ WORKING ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-        printf '%s\n' "${working_sessions[@]}"
+        printf '%s\n' "${working_panes[@]}"
     fi
-    
-    # Done sessions
-    if [ ${#done_sessions[@]} -gt 0 ]; then
-        [ ${#working_sessions[@]} -gt 0 ] && echo
+
+    # Done panes
+    if [ ${#done_panes[@]} -gt 0 ]; then
+        [ ${#working_panes[@]} -gt 0 ] && echo
         echo -e "\033[1;32m━━━ ✓ DONE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-        printf '%s\n' "${done_sessions[@]}"
+        printf '%s\n' "${done_panes[@]}"
     fi
-    
-    # Wait sessions
-    if [ ${#wait_sessions[@]} -gt 0 ]; then
-        [ ${#working_sessions[@]} -gt 0 ] || [ ${#done_sessions[@]} -gt 0 ] && echo
+
+    # Wait panes
+    if [ ${#wait_panes[@]} -gt 0 ]; then
+        [ ${#working_panes[@]} -gt 0 ] || [ ${#done_panes[@]} -gt 0 ] && echo
         echo -e "\033[1;36m━━━ ⏳ WAIT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-        printf '%s\n' "${wait_sessions[@]}"
+        printf '%s\n' "${wait_panes[@]}"
     fi
-    
-    # No Claude sessions
-    if [ ${#no_claude_sessions[@]} -gt 0 ]; then
-        [ ${#working_sessions[@]} -gt 0 ] || [ ${#done_sessions[@]} -gt 0 ] || [ ${#wait_sessions[@]} -gt 0 ] && echo
+
+    # No Claude panes
+    if [ ${#no_claude_panes[@]} -gt 0 ]; then
+        [ ${#working_panes[@]} -gt 0 ] || [ ${#done_panes[@]} -gt 0 ] || [ ${#wait_panes[@]} -gt 0 ] && echo
         echo -e "\033[1;90m━━━ NO CLAUDE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-        printf '%s\n' "${no_claude_sessions[@]}"
+        printf '%s\n' "${no_claude_panes[@]}"
     fi
 }
 
 # Handle --no-fzf flag for daemon refresh
 if [ "$1" = "--no-fzf" ]; then
-    get_sessions_with_status
+    get_panes_with_status
     exit 0
 fi
 
@@ -186,40 +170,52 @@ perform_full_reset() {
     # Stop daemons
     pkill -f "daemon-monitor.sh" 2>/dev/null
     pkill -f "smart-monitor.sh" 2>/dev/null
-    
+
     # Clear only stale cache files, not active working status
     # Clear PID files
     find "$STATUS_DIR" -type f -name "*.pid" -delete 2>/dev/null
-    
+
     # Clear wait files
     find "$STATUS_DIR/wait" -type f -name "*.wait" -delete 2>/dev/null
-    
+
     # Clear temp files
     rm -f "$STATUS_DIR"/.*.status.tmp 2>/dev/null
-    
-    # Check each status file and only remove if Claude is not running in that session
+
+    # Check each status file and only remove if Claude is not running in that pane
     for status_file in "$STATUS_DIR"/*.status; do
         [ ! -f "$status_file" ] && continue
-        
-        # Extract session name from filename
-        session_name=$(basename "$status_file" .status)
-        
+
+        # Extract pane_id from filename (e.g., session_w0_p0.status -> session_w0_p0)
+        pane_id=$(basename "$status_file" .status)
+
         # Skip remote status files
-        if [[ "$session_name" == *"-remote" ]]; then
+        if [[ "$pane_id" == *"-remote" ]]; then
             continue
         fi
-        
-        # Check if Claude is actually running in this session
-        if ! has_claude_in_session "$session_name"; then
-            # Claude is not running, safe to remove stale status
+
+        # Parse pane_id to get session, window, pane
+        # Format: session_wN_pN
+        if [[ "$pane_id" =~ ^(.+)_w([0-9]+)_p([0-9]+)$ ]]; then
+            local session="${BASH_REMATCH[1]}"
+            local window="${BASH_REMATCH[2]}"
+            local pane="${BASH_REMATCH[3]}"
+
+            # Get pane PID and check if Claude is running
+            local pane_pid=$(tmux display-message -t "${session}:${window}.${pane}" -p '#{pane_pid}' 2>/dev/null)
+            if [ -n "$pane_pid" ] && ! has_claude_in_pane "$pane_pid"; then
+                # Claude is not running, safe to remove stale status
+                rm -f "$status_file"
+            fi
+        else
+            # Old format status file, remove it
             rm -f "$status_file"
         fi
     done
-    
+
     # Restart smart-monitor daemon
     "$SCRIPT_DIR/../smart-monitor.sh" stop >/dev/null 2>&1
     "$SCRIPT_DIR/../smart-monitor.sh" start >/dev/null 2>&1
-    
+
     # Restart daemon monitor
     "$SCRIPT_DIR/daemon-monitor.sh" >/dev/null 2>&1 &
 }
@@ -227,31 +223,35 @@ perform_full_reset() {
 # Handle --reset flag for full reset
 if [ "$1" = "--reset" ]; then
     perform_full_reset
-    get_sessions_with_status
+    get_panes_with_status
     exit 0
 fi
 
 # Main
-sessions=$(get_sessions_with_status)
+panes=$(get_panes_with_status)
 
-# Add the reminder at the bottom of the session list
-sessions_with_reminder=$(echo -e "$(get_sessions_with_status)\n\n\033[1;36m━━━ Hit Ctrl-R to clear caches and reset everything! ━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
+# Add the reminder at the bottom of the pane list
+panes_with_reminder=$(echo -e "$(get_panes_with_status)\n\n\033[1;36m━━━ Hit Ctrl-R to clear caches and reset everything! ━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
 
 # Use fzf with manual refresh (Ctrl-R)
-selected=$(echo "$sessions_with_reminder" | fzf \
+selected=$(echo "$panes_with_reminder" | fzf \
     --ansi \
     --no-sort \
-    --header="Sessions grouped by Claude status | j/k: navigate | Enter: select | Esc: cancel | Ctrl-R: full reset" \
-    --preview 'if echo {} | grep -q "━━━"; then echo "Category separator"; else session=$(echo {} | awk "{print \$1}"); tmux capture-pane -pJ -t "$session" 2>/dev/null | cat -s || echo "No preview available"; fi' \
+    --header="Panes grouped by Claude status (session:window:pane) | j/k: navigate | Enter: select | Esc: cancel | Ctrl-R: full reset" \
+    --preview 'if echo {} | grep -q "━━━"; then echo "Category separator"; else target=$(echo {} | awk "{print \$1}"); session=$(echo "$target" | cut -d: -f1); window=$(echo "$target" | cut -d: -f2); pane=$(echo "$target" | cut -d: -f3); tmux capture-pane -pJ -t "${session}:${window}.${pane}" 2>/dev/null | cat -s || echo "No preview available"; fi' \
     --preview-window=right:40% \
-    --prompt="Session> " \
+    --prompt="Pane> " \
     --bind="j:down,k:up,ctrl-j:preview-down,ctrl-k:preview-up" \
     --bind="ctrl-r:reload(bash '$0' --reset)" \
     --layout=reverse \
     --info=inline)
 
-# Switch to selected session (skip separator lines)
+# Switch to selected pane (skip separator lines)
 if [ -n "$selected" ] && ! echo "$selected" | grep -q "━━━"; then
-    session_name=$(echo "$selected" | awk '{print $1}')
-    tmux switch-client -t "$session_name"
+    target=$(echo "$selected" | awk '{print $1}')
+    session=$(echo "$target" | cut -d: -f1)
+    window=$(echo "$target" | cut -d: -f2)
+    pane=$(echo "$target" | cut -d: -f3)
+    # Switch to the specific pane
+    tmux switch-client -t "${session}:${window}.${pane}"
 fi
