@@ -7,6 +7,12 @@ STATUS_DIR="$HOME/.cache/tmux-claude-status"
 NOTIFICATION_SOUND="/usr/share/sounds/freedesktop/stereo/complete.oga"
 LAST_STATUS_FILE="$STATUS_DIR/.last-status-summary"
 
+# Validate pane-level filename format: session_wN_pN
+is_valid_pane_format() {
+    local filename="$1"
+    [[ "$filename" =~ ^(.+)_w([0-9]+)_p([0-9]+)$ ]]
+}
+
 # Count Claude panes by status
 count_claude_status() {
     local working=0
@@ -25,6 +31,11 @@ count_claude_status() {
             continue
         fi
 
+        # Validate pane-level format (skip old session-level files)
+        if ! is_valid_pane_format "$pane_id"; then
+            continue
+        fi
+
         # Read status
         local status=$(cat "$status_file" 2>/dev/null)
         if [ -n "$status" ]; then
@@ -40,6 +51,12 @@ count_claude_status() {
     # Also count remote status files
     for remote_file in "$STATUS_DIR"/*-remote.status; do
         [ ! -f "$remote_file" ] && continue
+
+        # Extract pane_id (strip -remote suffix) and validate format
+        local remote_pane_id=$(basename "$remote_file" -remote.status)
+        if ! is_valid_pane_format "$remote_pane_id"; then
+            continue
+        fi
 
         local status=$(cat "$remote_file" 2>/dev/null)
         if [ -n "$status" ]; then

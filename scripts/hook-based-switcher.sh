@@ -9,7 +9,8 @@ STATUS_DIR="$HOME/.cache/tmux-claude-status"
 # Function to check if Claude is running in a specific pane
 has_claude_in_pane() {
     local pane_pid="$1"
-    if pgrep -P "$pane_pid" -f "claude" >/dev/null 2>&1; then
+    # Use ps instead of pgrep -P as pgrep is unreliable on macOS for finding children
+    if ps -e -o ppid,command | awk -v ppid="$pane_pid" '$1 == ppid' | grep -q "claude"; then
         return 0
     fi
     return 1
